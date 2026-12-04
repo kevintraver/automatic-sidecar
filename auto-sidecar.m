@@ -89,6 +89,10 @@ static void disconnectSidecar(void (^done)(void)) {
 // The USB-C port controller reads the identity of what's plugged in over USB Power Delivery. Unlike the
 // USB device list, this doesn't flap while the iPad enumerates, and it still works after a restart, when
 // macOS doesn't register an iPad that stayed plugged in as a USB device.
+//
+// A port keeps SOPMfgString from the last device that reported one, and ConnectionActive can stay on with
+// only the CC lines up: a charger plugged in where the iPad was, or moisture in the port (which also sets off
+// "Liquid Detected in USB-C Port"). So also require a USB data transport, which only a real partner brings up.
 static BOOL iPadOnUSBCPort(void) {
     io_iterator_t iterator;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccessoryManager"), &iterator) != KERN_SUCCESS) return NO;
@@ -97,7 +101,10 @@ static BOOL iPadOnUSBCPort(void) {
     while ((port = IOIteratorNext(iterator))) {
         id maker = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("SOPMfgString"), kCFAllocatorDefault, 0));
         id active = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("ConnectionActive"), kCFAllocatorDefault, 0));
-        if ([active isEqual:@YES] && [maker isKindOfClass:NSString.class] && [maker hasPrefix:@"iPad"]) found = YES;
+        id transports = CFBridgingRelease(IORegistryEntryCreateCFProperty(port, CFSTR("TransportsActive"), kCFAllocatorDefault, 0));
+        BOOL usb = [transports isKindOfClass:NSArray.class] &&
+                   ([transports containsObject:@"USB2"] || [transports containsObject:@"USB3"]);
+        if ([active isEqual:@YES] && usb && [maker isKindOfClass:NSString.class] && [maker hasPrefix:@"iPad"]) found = YES;
         IOObjectRelease(port);
     }
     IOObjectRelease(iterator);
