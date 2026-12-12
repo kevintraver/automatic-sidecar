@@ -38,7 +38,9 @@ auto-sidecar disconnect    # stop Sidecar once and exit
 auto-sidecar watch         # watch the USB-C ports (what the LaunchAgent runs)
 ```
 
-If you have more than one iPad, set `AUTO_SIDECAR_DEVICE` to the device name (as shown by `list`) to choose one. For the LaunchAgent, add it under `EnvironmentVariables` in `~/Library/LaunchAgents/com.kevintraver.auto-sidecar.plist`.
+If you have more than one iPad, set `AUTO_SIDECAR_DEVICE` to the device name shown by `list`. For the LaunchAgent, add it under `EnvironmentVariables` in `~/Library/LaunchAgents/com.kevintraver.auto-sidecar.plist`, then run `./install.sh` to reload the agent. Reinstalling preserves that preference.
+
+On unplug, the agent disconnects only the iPad it was managing. The manual `disconnect` command ends all Sidecar sessions and exits with status 1 if any disconnect fails. It exits with status 0 when nothing is connected.
 
 Logs go to `~/Library/Logs/auto-sidecar.log`.
 
@@ -48,7 +50,7 @@ Everything is driven by events from macOS. There are no polling loops, and only 
 
 ### Detecting the cable
 
-The Mac's USB-C port controller reads the identity of whatever is plugged in, over USB Power Delivery. Each port is an `IOAccessoryManager` service in IOKit, and an attached iPad shows up as `SOPMfgString = "iPad"` with `ConnectionActive = Yes`. The agent registers for each port's general-interest notifications, which the kernel sends whenever the port's properties change, so it hears about a plug-in or unplug the moment it happens.
+The Mac's USB-C port controller reads the identity of whatever is plugged in, over USB Power Delivery. Each port is an `IOAccessoryManager` service in IOKit, and an attached iPad shows up as `SOPMfgString = "iPad"` with `ConnectionActive = Yes`. The port can retain an old device name, so the agent also checks for USB2 or USB3 in `TransportsActive`. The agent registers for each port's general-interest notifications, which the kernel sends whenever the port's properties change, so it hears about a plug-in or unplug the moment it happens.
 
 This is more reliable than watching the USB device list (the approach apps like [Stecker](https://apps.apple.com/us/app/stecker/id6447288587) use to run Shortcuts on device attach):
 
@@ -63,11 +65,15 @@ It calls the private `SidecarCore.framework`, the API behind Control Center's Sc
 - `connectToDevice:completion:` starts Sidecar
 - `disconnectFromDevice:completion:` stops it
 
-Sidecar can only run over the cable once `rapportd` has found the iPad on the cable's network link, a few seconds after plug-in. A connect sent earlier silently goes over wireless instead and takes several seconds longer. So after a plug-in the agent watches the log (`log stream`) for `rapportd`'s `Bonjour device changed ... DirectLink` and connects then. Sidecar's own device status says the same thing (bit `0x1000000`, which SidecarRelay calls `USB`, and a change is announced on the Darwin notification `user.uid.<uid>.com.apple.sidecar-relay.device-generation`). The agent also connects on that signal, but SidecarRelay often publishes the status several seconds late.
+Sidecar can only run over the cable once `rapportd` has found the iPad on the cable's network link, a few seconds after plug-in. A connect sent earlier silently goes over wireless and takes several seconds longer. When a single iPad is visible and no name is configured, the agent can connect as soon as `rapportd` logs `Bonjour device changed ... DirectLink`.
 
-If the iPad doesn't answer (for example, while it's still waking up), the connect times out after 10 seconds with an alert on the Mac. The agent tries again on the next change to the iPad's status, or 5 seconds later if none comes first, up to 3 attempts per plug-in.
+That log message doesn't tell the agent which iPad is plugged in. When several iPads are visible or a name is configured, the agent waits for the USB flag on the specific device. SidecarRelay publishes this flag (bit `0x1000000`) and announces changes on the Darwin notification `user.uid.<uid>.com.apple.sidecar-relay.device-generation`. This can take a few extra seconds.
+
+If the iPad doesn't answer (for example, while it's still waking up), the connect times out after 10 seconds with an alert on the Mac. The agent tries again on the next change to the iPad's status, or 5 seconds later if none comes first, up to 3 attempts per plug-in. Replugging gives the iPad three fresh attempts, even if an earlier request is still finishing.
 
 ### Unplugging cleanly
+
+The agent remembers the iPad's identifier and checks it again just before disconnecting. If you switch to another iPad while the agent waits for wireless, the new session stays open. If you plug the cable back in after a disconnect request has gone out, the agent waits for the result and checks whether it needs to reconnect.
 
 Disconnecting right after the cable is pulled leaves the iPad stuck on a "Connection lost" screen, and the next connect fails with an "Unable to Connect" alert on the Mac. The system logs (`log show --predicate 'process == "SidecarRelay" OR process == "SidecarDisplayAgent"'`) show why:
 
@@ -86,6 +92,10 @@ None of this is documented by Apple. Other tools that use the same API: [Ocasio-
 ## Caveats
 
 `SidecarCore` is a private framework. A future macOS update could rename or change it and break this tool. Several signals are undocumented log messages (`rapportd`'s `DirectLink` discovery, and `SidecarDisplayAgent`'s connect, video-start and reconnect-failure lines) and a status bit, any of which Apple could change. If the plug-in signals change, Sidecar still starts once its own status catches up. If the unplug messages change, the agent falls back to disconnecting 10 seconds after the unplug. If Sidecar takes longer than that to move to wireless, the iPad may be left on "Connection lost" until it gives up on its own.
+
+## Tests
+
+Run `./tests/run.sh` on macOS. The tests simulate Sidecar devices, cable changes and log messages. The installer test uses a temporary home directory and a stand-in for `launchctl`, so your running agent and display sessions stay untouched.
 
 ## License
 

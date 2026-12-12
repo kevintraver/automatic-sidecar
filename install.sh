@@ -10,19 +10,22 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p "${BIN:h}" "${PLIST:h}"
 clang -fobjc-arc -O2 -framework Foundation -framework IOKit -framework CoreGraphics auto-sidecar.m -o "$BIN"
 
-cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$BIN</string><string>watch</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/auto-sidecar.log</string>
-</dict>
-</plist>
-EOF
+# Keep user settings such as EnvironmentVariables.AUTO_SIDECAR_DEVICE on reinstall.
+tmp=$(mktemp "$PLIST.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+if [[ -f "$PLIST" ]]; then
+    plutil -convert xml1 -o "$tmp" "$PLIST"
+else
+    plutil -create xml1 "$tmp"
+fi
+plutil -replace Label -string "$LABEL" "$tmp"
+plutil -replace ProgramArguments -array "$tmp"
+plutil -insert ProgramArguments.0 -string "$BIN" "$tmp"
+plutil -insert ProgramArguments.1 -string watch "$tmp"
+plutil -replace RunAtLoad -bool true "$tmp"
+plutil -replace KeepAlive -bool true "$tmp"
+plutil -replace StandardErrorPath -string "$HOME/Library/Logs/auto-sidecar.log" "$tmp"
+mv "$tmp" "$PLIST"
 
 launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
 # bootout returns before the old agent is gone; bootstrap fails with an I/O error until it is

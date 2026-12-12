@@ -35,10 +35,21 @@ static SidecarDisplayManager *manager(void) {
     return [NSClassFromString(@"SidecarDisplayManager") sharedManager];
 }
 
-static SidecarDevice *targetDevice(void) {
-    NSString *wanted = NSProcessInfo.processInfo.environment[@"AUTO_SIDECAR_DEVICE"];
-    for (SidecarDevice *d in manager().devices) {
+static NSString *preferredDeviceName(void) {
+    return NSProcessInfo.processInfo.environment[@"AUTO_SIDECAR_DEVICE"];
+}
+
+static SidecarDevice *targetDevice(NSArray<SidecarDevice *> *devices, NSString *wanted, BOOL requireUSB) {
+    for (SidecarDevice *d in devices) {
+        if (requireUSB && !(d.status & kSidecarStatusUSB)) continue;
         if (!wanted || [d.name isEqualToString:wanted]) return d;
+    }
+    return nil;
+}
+
+static SidecarDevice *deviceWithID(NSArray<SidecarDevice *> *devices, NSUUID *identifier) {
+    for (SidecarDevice *d in devices) {
+        if ([identifier isEqual:d.identifier]) return d;
     }
     return nil;
 }
@@ -67,20 +78,24 @@ static void clearStaleConnection(void) {
     notify_post(name.UTF8String);
 }
 
-static void disconnectSidecar(void (^done)(void)) {
-    NSArray<SidecarDevice *> *connected = manager().connectedDevices;
+static void disconnectSidecar(NSArray<SidecarDevice *> *connected, void (^done)(BOOL success)) {
     if (connected.count == 0) {
-        done();
+        done(YES);
         return;
     }
     __block NSUInteger pending = connected.count;
+    __block BOOL success = YES;
     for (SidecarDevice *device in connected) {
         NSLog(@"Disconnecting Sidecar from %@", device.name);
         [manager() disconnectFromDevice:device completion:^(NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (error) NSLog(@"Sidecar disconnect failed: %@", error.localizedDescription);
-                else NSLog(@"Sidecar disconnected from %@", device.name);
-                if (--pending == 0) done();
+                if (error) {
+                    success = NO;
+                    NSLog(@"Sidecar disconnect failed: %@", error.localizedDescription);
+                } else {
+                    NSLog(@"Sidecar disconnected from %@", device.name);
+                }
+                if (--pending == 0) done(success);
             });
         }];
     }
@@ -111,6 +126,21 @@ static BOOL iPadOnUSBCPort(void) {
     return found;
 }
 
+// A pipe read can split a log entry anywhere, including in the middle of a UTF-8 character.
+static void readLogEntries(NSMutableData *pending, NSData *data, NSString *entryMarker, void (^onLine)(NSString *)) {
+    NSUInteger previousLength = pending.length;
+    [pending appendData:data];
+    const char *bytes = pending.bytes;
+    NSUInteger start = 0;
+    for (NSUInteger i = previousLength, end = pending.length; i < end; ++i) {
+        if (bytes[i] != '\n') continue;
+        NSString *line = [[NSString alloc] initWithBytes:bytes + start length:i - start encoding:NSUTF8StringEncoding];
+        if ([line containsString:entryMarker]) onLine(line);
+        start = i + 1;
+    }
+    if (start) [pending replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+}
+
 // After an unplug, Sidecar's session is stuck on the dead USB link, and a disconnect sent on it never
 // reaches the iPad, which then sits on "Connection lost". Within a few seconds Sidecar's video stream times
 // out and it reconnects over wireless (AWDL): SidecarDisplayAgent logs "=== Sidecar Connected ... [AWDL] ===",
@@ -137,7 +167,15 @@ static void startLogWatch(NSTask *__strong *slot, NSString *process, NSString *p
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    NSError *error;
+    if (![task launchAndReturnError:&error]) {
+        NSLog(@"Could not start log stream: %@", error.localizedDescription);
+        return;
+    }
+    *slot = task;
+
     NSString *entryMarker = [process stringByAppendingString:@"["];  // compact entries read "... process[pid:tid] ..."
+    NSMutableData *pending = [NSMutableData data];
     pipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
         NSData *data = handle.availableData;
         if (data.length == 0) {  // EOF: the stream was stopped. Clear the handler (else it fires forever) and close the pipe (else its fd leaks).
@@ -145,20 +183,12 @@ static void startLogWatch(NSTask *__strong *slot, NSString *process, NSString *p
             [handle closeFile];
             return;
         }
-        NSString *output = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        for (NSString *line in [output componentsSeparatedByString:@"\n"]) {
-            if (![line containsString:entryMarker]) continue;
+        readLogEntries(pending, data, entryMarker, ^(NSString *line) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (*slot == task) onLine(line);
             });
-        }
+        });
     };
-    NSError *error;
-    if (![task launchAndReturnError:&error]) {
-        NSLog(@"Could not start log stream: %@", error.localizedDescription);
-        return;
-    }
-    *slot = task;
 }
 
 static NSTask *sessionWatch = nil;    // during an unplug: is the session back on wireless?
@@ -188,17 +218,18 @@ static void startSessionWatch(void (^onReady)(NSString *reason)) {
         });
 }
 
-static BOOL pluggedIn = NO;     // an iPad is on a USB-C port
-static BOOL wantConnect = NO;   // plugged in, and Sidecar not yet started for this plug-in
-static BOOL connecting = NO;
-static BOOL directLinkUp = NO;  // rapportd has found the iPad over the cable since it was plugged in
+static BOOL pluggedIn = NO;       // an iPad is on a USB-C port
+static BOOL wantConnect = NO;     // still waiting to start Sidecar for this plug-in
+static BOOL requestInFlight = NO;  // serialize Sidecar connects and disconnects
+static NSUUID *managedID;         // only this iPad may be disconnected on unplug
+static NSUUID *directLinkID;      // the sole visible iPad when rapportd announced the cable
+static NSUInteger generation = 0; // invalidate old callbacks on a cable change or a newer attempt
 static int connectFailures = 0;
 static const int kMaxConnectFailures = 3;
 static const double kConnectRetrySeconds = 5;  // after a failed connect, if no device change comes first
-static NSUInteger unplugGeneration = 0;  // bumped to cancel a pending unplug
 static const double kUnplugFallbackSeconds = 10;  // if neither log line shows up
 
-static void handleUnplug(void);
+static void scheduleDisconnect(void);
 
 // Connect once the iPad is reachable over the cable: rapportd logs "Bonjour device changed ... DirectLink"
 // when it finds the iPad on the cable's network link. Sidecar's own USB flag says the same, but SidecarRelay
@@ -207,49 +238,83 @@ static void handleUnplug(void);
 // e.g. while it is still waking), and nothing may change on the iPad's side afterward, so a failed connect
 // also tries again after kConnectRetrySeconds. Calling this when there's nothing to do is harmless.
 static void tryConnect(void) {
-    if (!wantConnect || connecting) return;
-    if (manager().connectedDevices.count > 0) {
+    if (!wantConnect || requestInFlight) return;
+    NSArray<SidecarDevice *> *devices = manager().devices;
+    NSArray<SidecarDevice *> *connected = manager().connectedDevices;
+    NSString *wanted = preferredDeviceName();
+    // A DirectLink log doesn't identify an iPad. Wait for per-device USB status when choosing by name
+    // or when the visible device list doesn't match the single iPad seen at discovery.
+    BOOL direct = !wanted && devices.count == 1 && [directLinkID isEqual:devices.firstObject.identifier];
+    SidecarDevice *device = targetDevice(devices, wanted, !direct);
+    if (connected.count > 0) {
+        SidecarDevice *managed = deviceWithID(connected, managedID);
+        if (managed && ![managedID isEqual:device.identifier]) {
+            // On a quick replug, wait for the cable to identify itself before switching iPads.
+            if (!device && !targetDevice(devices, nil, YES)) return;
+            wantConnect = NO;
+            scheduleDisconnect();
+            return;
+        }
+        // An agent restart can find a session already running on the selected cable.
+        if (!managed && (device.status & kSidecarStatusUSB)) managed = deviceWithID(connected, device.identifier);
+        managedID = managed.identifier;
         NSLog(@"Sidecar already connected");
         wantConnect = NO;
         stopDirectLinkWatch();
         return;
     }
-    SidecarDevice *device = targetDevice();
-    if (!device || !(directLinkUp || (device.status & kSidecarStatusUSB))) return;  // not ready; a later event calls again
-    connecting = YES;
+    managedID = nil;
+    if (!device.identifier) return;
+    NSUInteger mine = ++generation;
+    requestInFlight = YES;
     NSLog(@"Connecting Sidecar to %@", device.name);
     [manager() connectToDevice:device completion:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            connecting = NO;
-            if (error) {
-                NSLog(@"Sidecar connect failed: %@", error.localizedDescription);
-                if (++connectFailures >= kMaxConnectFailures) {
-                    NSLog(@"Giving up on connecting Sidecar");
-                    wantConnect = NO;
-                    stopDirectLinkWatch();
-                } else {
-                    after(kConnectRetrySeconds, ^{ tryConnect(); });  // or sooner, on a device change
-                }
+            requestInFlight = NO;
+            if (!error) {
+                managedID = device.identifier;
+                NSLog(@"Sidecar connected to %@", device.name);
+            }
+            if (mine != generation) {
+                // The cable changed while Sidecar was answering. A late failure costs the new plug-in no retries.
+                if (pluggedIn) tryConnect();
+                else if (!error) scheduleDisconnect();
                 return;
             }
-            NSLog(@"Sidecar connected to %@", device.name);
+            if (error) {
+                NSLog(@"Sidecar connect failed: %@", error.localizedDescription);
+                if (++connectFailures < kMaxConnectFailures) {
+                    after(kConnectRetrySeconds, ^{ if (mine == generation) tryConnect(); });
+                    return;
+                }
+                NSLog(@"Giving up on connecting Sidecar");
+            }
             wantConnect = NO;
             stopDirectLinkWatch();
-            if (!pluggedIn) handleUnplug();  // unplugged while connecting
         });
     }];
 }
 
-static void handleUnplug(void) {
-    NSUInteger mine = ++unplugGeneration;
-    if (connecting) return;  // the connect's completion handles it
-    if (manager().connectedDevices.count == 0) return;
+static void scheduleDisconnect(void) {
+    if (requestInFlight || !managedID) return;
+    NSUInteger mine = generation;
     void (^finish)(NSString *) = ^(NSString *reason) {
-        if (mine != unplugGeneration) return;
-        ++unplugGeneration;
-        NSLog(@"%@; disconnecting", reason);
+        if (mine != generation) return;
+        ++generation;
         stopSessionWatch();
-        disconnectSidecar(^{ clearStaleConnection(); });
+        // The user may have switched sessions during the wireless handoff.
+        SidecarDevice *device = deviceWithID(manager().connectedDevices, managedID);
+        if (device) NSLog(@"%@; disconnecting", reason);
+        requestInFlight = YES;
+        disconnectSidecar(device ? @[device] : @[], ^(BOOL success) {
+            requestInFlight = NO;
+            if (success) {
+                managedID = nil;
+                if (device) clearStaleConnection();
+                wantConnect = pluggedIn;
+            }
+            tryConnect();  // a new cable may have arrived before the disconnect finished
+        });
     };
     if (CGDisplayIsAsleep(CGMainDisplayID())) {
         finish(@"Mac display is asleep, so Sidecar is paused");
@@ -259,35 +324,39 @@ static void handleUnplug(void) {
     after(kUnplugFallbackSeconds, ^{ finish(@"Did not see Sidecar move to wireless"); });
 }
 
-static void portsChanged(void) {
-    BOOL now = iPadOnUSBCPort();
+static void directLinkChanged(BOOL up) {
+    NSArray<SidecarDevice *> *devices = manager().devices;
+    directLinkID = up && devices.count == 1 ? devices.firstObject.identifier : nil;
+    tryConnect();
+}
+
+static void portsChanged(BOOL now) {
     if (now == pluggedIn) return;
     pluggedIn = now;
+    ++generation;
     if (now) {
         NSLog(@"iPad plugged in");
-        ++unplugGeneration;
         stopSessionWatch();
         wantConnect = YES;
         connectFailures = 0;
-        directLinkUp = NO;
+        directLinkID = nil;
         stopDirectLinkWatch();
-        startLogWatch(&directLinkWatch, @"rapportd",
-            @"eventMessage BEGINSWITH \"Bonjour device\" AND eventMessage CONTAINS \"DirectLink\"",
-            ^(NSString *line) {
-                directLinkUp = ![line containsString:@"Bonjour device lost"];
-                tryConnect();
-            });
+        if (!preferredDeviceName()) {
+            startLogWatch(&directLinkWatch, @"rapportd",
+                @"eventMessage BEGINSWITH \"Bonjour device\" AND eventMessage CONTAINS \"DirectLink\"",
+                ^(NSString *line) { directLinkChanged(![line containsString:@"Bonjour device lost"]); });
+        }
         tryConnect();
     } else {
-        NSLog(@"iPad unplugged; disconnecting Sidecar once it has moved to wireless");
+        NSLog(@"iPad unplugged");
         wantConnect = NO;
         stopDirectLinkWatch();
-        handleUnplug();
+        scheduleDisconnect();
     }
 }
 
 static void portMessage(void *refcon, io_service_t service, natural_t messageType, void *argument) {
-    portsChanged();
+    portsChanged(iPadOnUSBCPort());
 }
 
 static int watch(void) {
@@ -315,7 +384,7 @@ static int watch(void) {
     notify_register_dispatch(deviceGenerationNotification().UTF8String, &token, dispatch_get_main_queue(), ^(int t) { tryConnect(); });
 
     NSLog(@"Watching for an iPad on USB-C");
-    portsChanged();  // an iPad already plugged in, including after a restart
+    portsChanged(iPadOnUSBCPort());  // an iPad already plugged in, including after a restart
     // Drain a pool per pass: objects Foundation autoreleases on the main thread (such as each stopped
     // log stream's NSTask and pipe) would otherwise pile up in main's pool, which never drains.
     for (;;) @autoreleasepool {
@@ -335,12 +404,12 @@ int main(int argc, const char *argv[]) {
             NSArray *connected = manager().connectedDevices;
             for (SidecarDevice *d in manager().devices) {
                 printf("%s%s%s\n", d.name.UTF8String, (d.status & kSidecarStatusUSB) ? " (USB)" : "",
-                       [connected containsObject:d] ? " (connected)" : "");
+                       deviceWithID(connected, d.identifier) ? " (connected)" : "");
             }
             return 0;
         }
         if ([command isEqualToString:@"connect"]) {
-            SidecarDevice *device = targetDevice();
+            SidecarDevice *device = targetDevice(manager().devices, preferredDeviceName(), NO);
             if (!device) {
                 fprintf(stderr, "No Sidecar device found\n");
                 return 1;
@@ -353,7 +422,7 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         if ([command isEqualToString:@"disconnect"]) {
-            disconnectSidecar(^{ exit(0); });
+            disconnectSidecar(manager().connectedDevices, ^(BOOL success) { exit(success ? 0 : 1); });
             CFRunLoopRun();
             return 1;
         }
