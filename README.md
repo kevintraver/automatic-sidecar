@@ -46,7 +46,7 @@ Logs go to `~/Library/Logs/auto-sidecar.log`.
 
 ## How it works
 
-Everything is driven by events from macOS. There are no polling loops, and only two timers: a retry after a failed connect, and a last-resort fallback on unplug.
+The agent listens for macOS events. It schedules short checks after a failed connection, a display wake, or an unplug. It doesn't poll in the background.
 
 ### Detecting the cable
 
@@ -70,6 +70,12 @@ Sidecar can only run over the cable once `rapportd` has found the iPad on the ca
 That log message doesn't tell the agent which iPad is plugged in. When several iPads are visible or a name is configured, the agent waits for the USB flag on the specific device. SidecarRelay publishes this flag (bit `0x1000000`) and announces changes on the Darwin notification `user.uid.<uid>.com.apple.sidecar-relay.device-generation`. This can take a few extra seconds.
 
 If the iPad doesn't answer (for example, while it's still waking up), the connect times out after 10 seconds with an alert on the Mac. The agent tries again on the next change to the iPad's status, or 5 seconds later if none comes first, up to 3 attempts per plug-in. Replugging gives the iPad three fresh attempts, even if an earlier request is still finishing.
+
+### Resuming after a lock or display sleep
+
+macOS normally resumes Sidecar itself. The agent checks for a session 3 seconds after the display wakes and again at 12 seconds to catch a slow timeout. If no session is active, it checks a short window of the Mac's Sidecar log for a failed wake attempt on the iPad it was managing. Sidecar can report "Connected" just before failing, so the agent treats video starting as evidence of a successful resume. A manual disconnect alone never triggers a retry.
+
+After a confirmed failure the agent retries once, only if the same iPad is still plugged in and reachable over USB. If the USB link needs time to return, the agent listens for up to 30 seconds. Another session, a cable change, or a new sleep cancels the pending retry. The original macOS error alert may still appear.
 
 ### Unplugging cleanly
 
@@ -95,7 +101,7 @@ None of this is documented by Apple. Other tools that use the same API: [Ocasio-
 
 ## Tests
 
-Run `./tests/run.sh` on macOS. The tests simulate Sidecar devices, cable changes and log messages. The installer test uses a temporary home directory and a stand-in for `launchctl`, so your running agent and display sessions stay untouched.
+Run `./tests/run.sh` on macOS. The tests simulate Sidecar devices, display sleep and wake, cable changes and log messages. The installer test uses a temporary home directory and a stand-in for `launchctl`, so your running agent and display sessions stay untouched.
 
 ## License
 

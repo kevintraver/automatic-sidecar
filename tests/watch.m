@@ -6,6 +6,16 @@
 // Drive callbacks and timers explicitly. Never launch log stream or change Control Center.
 static dispatch_block_t timer;
 static BOOL asleep = YES;
+static NSString *wakeLog;
+static int logQueries;
+
+static void fireTimer(void) {
+    dispatch_block_t callback = timer;
+    assert(callback);
+    timer = nil;
+    callback();
+}
+
 @interface TestTask : NSObject
 @property NSURL *executableURL;
 @property NSArray *arguments;
@@ -13,7 +23,15 @@ static BOOL asleep = YES;
 @property NSFileHandle *standardError;
 @end
 @implementation TestTask
-- (BOOL)launchAndReturnError:(NSError **)error { return NO; }
+- (BOOL)launchAndReturnError:(NSError **)error {
+    if (![self.arguments.firstObject isEqual:@"show"]) return NO;
+    logQueries++;
+    [self.standardOutput.fileHandleForWriting writeData:[wakeLog dataUsingEncoding:NSUTF8StringEncoding]];
+    [self.standardOutput.fileHandleForWriting closeFile];
+    return YES;
+}
+- (void)waitUntilExit {}
+- (int)terminationStatus { return 0; }
 - (void)terminate {}
 @end
 
@@ -63,7 +81,126 @@ static void complete(NSError *error) {
     callback(error);
 }
 
-int main(void) {
+static void checkWakeRecovery(SidecarDevice *a, SidecarDevice *b, NSError *failure) {
+    NSNotificationCenter *workspace = [NSNotificationCenter new];
+    observeDisplayPower(workspace);
+    void (^wake)(void) = ^{ [workspace postNotificationName:NSWorkspaceScreensDidWakeNotification object:nil]; };
+    a.identifier = [[NSUUID alloc] initWithUUIDString:@"1234ABCD-1111-2222-3333-444444444444"];
+    b.status = kSidecarStatusUSB;
+    available = @[a, b];
+    asleep = NO;
+    portsChanged(YES);
+    complete(nil);
+    available = @[b, a];
+
+    NSString *resume = @"SidecarDisplayAgent[1:2] === Display Wake: Reconnecting ===\n"
+                        "SidecarDisplayAgent[1:2] === Sidecar Reconnecting to iPad16,6 IDS 1234ABCD (1) ===\n"
+                        "SidecarDisplayAgent[1:2] === Sidecar Connected IDS 1234ABCD [Direct] ===\n";
+    NSString *error = @"SidecarDisplayAgent[1:2] Sidecar Error Alert: SidecarErrorDomain (-101) <private>\n";
+    NSString *video = @"SidecarDisplayAgent[1:2] AVCVideoStream-didStart\n";
+    NSString *failed = [resume stringByAppendingString:error];
+
+    // Give macOS the first chance to resume, without reading the log on success.
+    wake();
+    assert(timer && !reply);
+    fireTimer();
+    assert(!reply && !logQueries);
+
+    // A manual disconnect, a later failure after video starts, or a different iPad must stay idle.
+    sessions = @[];
+    for (NSString *log in @[@"", error, resume, [resume stringByAppendingString:video],
+                            [[resume stringByAppendingString:video] stringByAppendingString:error],
+                            [failed stringByAppendingString:video],
+                            [failed stringByAppendingString:@"SidecarDisplayAgent[1:2] === Display Wake ===\n"],
+                            [failed stringByReplacingOccurrencesOfString:@"1234ABCD" withString:@"99999999"]]) {
+        wakeLog = log;
+        wake();
+        fireTimer();
+        tryConnect();
+        assert(!reply);
+    }
+
+    // The failed wake looked connected for 9 ms but video never started.
+    wakeLog = failed;
+    wake();
+    assert(!reply);
+    fireTimer();
+    assert(connectingTo == a);
+    complete(nil);
+    fireTimer();  // The late check must not issue a second request.
+    assert(!reply);
+
+    // The original iPad may regain USB later. A different USB iPad is never a substitute.
+    sessions = @[];
+    a.status = 0;
+    wake();
+    fireTimer();
+    tryConnect();
+    assert(!reply);
+    a.status = kSidecarStatusUSB;
+    tryConnect();
+    assert(connectingTo == a);
+    complete(failure);
+    tryConnect();
+    assert(!reply);
+    fireTimer();
+    assert(!reply);
+
+    // If macOS takes longer to report the failure, the late check can still recover it.
+    wakeLog = [resume stringByAppendingString:@"SidecarDisplayAgent[1:2] Reconnect Failed\n"];
+    sessions = @[a];
+    wake();
+    fireTimer();
+    assert(!reply);
+    sessions = @[];
+    fireTimer();
+    assert(connectingTo == a);
+    complete(nil);
+
+    // The opportunity to recover expires even if USB later becomes available.
+    sessions = @[];
+    a.status = 0;
+    wake();
+    fireTimer();
+    fireTimer();
+    a.status = kSidecarStatusUSB;
+    tryConnect();
+    assert(!reply);
+
+    // A session started elsewhere while USB was unavailable must survive.
+    a.status = 0;
+    wake();
+    fireTimer();
+    sessions = @[b];
+    a.status = kSidecarStatusUSB;
+    tryConnect();
+    sessions = @[];
+    tryConnect();
+    assert(!reply);
+
+    // A new sleep cancels an outstanding retry.
+    a.status = 0;
+    wake();
+    fireTimer();
+    [workspace postNotificationName:NSWorkspaceScreensDidSleepNotification object:nil];
+    a.status = kSidecarStatusUSB;
+    tryConnect();
+    assert(!reply);
+
+    // A stale check cannot act after a second wake or a cable change.
+    wake();
+    dispatch_block_t stale = timer;
+    wake();
+    sessions = @[];
+    stale();
+    assert(!reply);
+    dispatch_block_t pending = timer;
+    portsChanged(NO);
+    pending();
+    assert(!reply);
+}
+
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         SidecarDevice *a = [SidecarDevice new], *b = [SidecarDevice new];
         a.identifier = [NSUUID UUID];
@@ -72,6 +209,11 @@ int main(void) {
         b.identifier = [NSUUID UUID];
         b.name = @"B";
         NSError *failure = [NSError errorWithDomain:@"Test" code:1 userInfo:nil];
+
+        if (argc == 2 && !strcmp(argv[1], "wake")) {
+            checkWakeRecovery(a, b, failure);
+            return 0;
+        }
 
         if (getenv("AUTO_SIDECAR_DEVICE")) {
             // The configured A is nearby while B is plugged in.
@@ -130,7 +272,7 @@ int main(void) {
         for (int i = 0; i < 3; ++i) {
             assert(connectingTo == a);
             complete(failure);
-            if (i < 2) timer();
+            if (i < 2) fireTimer();
         }
         tryConnect();
         assert(!reply);
@@ -145,7 +287,7 @@ int main(void) {
         complete(failure);
         oldRetry();
         assert(!reply);
-        timer();
+        fireTimer();
         assert(connectingTo == a);
 
         // A late success still needs to be cleaned up if the cable is gone.
@@ -168,7 +310,7 @@ int main(void) {
         refreshed.name = a.name;
         sessions = @[refreshed];
         portsChanged(NO);
-        timer();
+        fireTimer();
         assert(disconnectingFrom == refreshed);
         complete(nil);
 
@@ -177,7 +319,7 @@ int main(void) {
         complete(nil);
         portsChanged(NO);
         sessions = @[b];
-        timer();
+        fireTimer();
         assert(!reply);
 
         // The single-iPad fast path still works before Sidecar publishes USB status.
@@ -220,7 +362,7 @@ int main(void) {
         available = @[a, b];
         portsChanged(YES);
         complete(nil);
-        timer();
+        fireTimer();
         assert(disconnectingFrom == a);
         complete(nil);
         assert(connectingTo == b);
