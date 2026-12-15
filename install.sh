@@ -27,8 +27,9 @@ plutil -replace KeepAlive -bool true "$tmp"
 plutil -replace StandardErrorPath -string "$HOME/Library/Logs/auto-sidecar.log" "$tmp"
 mv "$tmp" "$PLIST"
 
-launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
-# bootout returns before the old agent is gone; bootstrap fails with an I/O error until it is
-while launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1; do sleep 0.1; done
+# A new bootstrap must follow launchd's removal of the old service.
+if launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout --wait "gui/$UID/$LABEL"
+fi
 launchctl bootstrap "gui/$UID" "$PLIST"
 echo "Installed. Logs: ~/Library/Logs/auto-sidecar.log"

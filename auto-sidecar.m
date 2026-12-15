@@ -28,9 +28,18 @@
 - (void)disconnectFromDevice:(SidecarDevice *)device completion:(void (^)(NSError *))completion;
 @end
 
+@interface SidecarDisplayConfig : NSObject
+@property (readonly) NSNumber *dataLink;
+@end
+
+@interface SidecarDisplayManager (Configuration)
+- (SidecarDisplayConfig *)configForDevice:(SidecarDevice *)device;
+@end
+
 // SidecarDevice.status is Rapport's device-flag word; this bit means the device is reachable over USB
 // (SidecarRelay names it "USB"). Sidecar only runs a session over the cable once it's set.
 static const unsigned long long kSidecarStatusUSB = 0x1000000;
+static NSString * const kManualDisconnect = @"com.kevintraver.auto-sidecar.disconnect";
 
 static SidecarDisplayManager *manager(void) {
     return [NSClassFromString(@"SidecarDisplayManager") sharedManager];
@@ -53,15 +62,6 @@ static SidecarDevice *deviceWithID(NSArray<SidecarDevice *> *devices, NSUUID *id
         if ([identifier isEqual:d.identifier]) return d;
     }
     return nil;
-}
-
-static void after(double seconds, dispatch_block_t block) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
-}
-
-// Posted by SidecarRelay whenever a device's status changes; Sidecar clients, Control Center among them, refetch on it.
-static NSString *deviceGenerationNotification(void) {
-    return [NSString stringWithFormat:@"user.uid.%d.com.apple.sidecar-relay.device-generation", getuid()];
 }
 
 // SidecarDisplayAgent publishes its sessions' state as the Darwin notification state of this name,
@@ -142,29 +142,14 @@ static void readLogEntries(NSMutableData *pending, NSData *data, NSString *entry
     if (start) [pending replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
 }
 
-// After an unplug, Sidecar's session is stuck on the dead USB link, and a disconnect sent on it never
-// reaches the iPad, which then sits on "Connection lost". Within a few seconds Sidecar's video stream times
-// out and it reconnects over wireless (AWDL): SidecarDisplayAgent logs "=== Sidecar Connected ... [AWDL] ===",
-// then "AVCVideoStream-didStart" once video is flowing to the iPad again. A disconnect sent before video
-// restarts still leaves "Connection lost" on screen for a few seconds; one sent after it puts the iPad
-// straight to sleep. If the iPad is gone entirely (for example, unplugged while the Mac slept), the
-// reconnect fails instead and Sidecar logs "Reconnect Failed". Watch for these, briefly.
-//
-// While the Mac's display sleeps, Sidecar pauses its session. When the display wakes it logs
-// "=== Display Wake: Reconnecting ===" and resumes on the link it had; if that was the unplugged cable,
-// it gives up 10 s later (SidecarErrorDomain -201) with an alert on the Mac. A paused session has no video
-// to strand on the iPad, so an unplug while the display sleeps, or a resume after one, disconnects right away.
-// Disconnecting a session that isn't running skips Sidecar's cleanup, including the change to the
-// connection-generation state that Control Center rereads Sidecar's connected devices on, so its Screen
-// Mirroring icon would stay lit. The agent changes that state itself (see clearStaleConnection).
-//
 // Runs `log stream` with a predicate, stores it in *slot, and hands each real entry (not log stream's own
 // header, which repeats the predicate) to the handler on the main queue while *slot still holds it.
-static void startLogWatch(NSTask *__strong *slot, NSString *process, NSString *predicate, void (^onLine)(NSString *line)) {
+static void startLogWatch(NSTask *__strong *slot, NSString *process, NSString *predicate,
+                          void (^onLine)(NSString *line), dispatch_block_t onLoss) {
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
-    task.arguments = @[@"stream", @"--style", @"compact", @"--predicate",
-                       [NSString stringWithFormat:@"process == \"%@\" AND (%@)", process, predicate]];
+    task.arguments = @[@"stream", @"--style", @"compact", @"--type", @"log",
+                       @"--process", process, @"--predicate", predicate];
     NSPipe *pipe = [NSPipe pipe];
     task.standardOutput = pipe;
     task.standardError = [NSFileHandle fileHandleWithNullDevice];
@@ -182,296 +167,368 @@ static void startLogWatch(NSTask *__strong *slot, NSString *process, NSString *p
         if (data.length == 0) {  // EOF: the stream was stopped. Clear the handler (else it fires forever) and close the pipe (else its fd leaks).
             handle.readabilityHandler = nil;
             [handle closeFile];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (*slot != task) return;
+                *slot = nil;
+                NSLog(@"Lost %@ event stream", process);
+                if (onLoss) onLoss();
+            });
             return;
         }
         readLogEntries(pending, data, entryMarker, ^(NSString *line) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (*slot == task) onLine(line);
+                @autoreleasepool { if (*slot == task) onLine(line); }
             });
         });
     };
 }
 
-static NSTask *sessionWatch = nil;    // during an unplug: is the session back on wireless?
-static NSTask *directLinkWatch = nil; // during a plug-in: has rapportd found the iPad over the cable?
+static NSTask *sessionWatch, *directLinkWatch;
+static BOOL pluggedIn, wantConnect, requestInFlight, unplugging;
+static NSUUID *managedID, *directLinkID;
+// Sidecar's completion and the notification invalidating its cached list can arrive in either order.
+static BOOL awaitingSession;
+static NSUUID *disconnectedID;
+static NSUInteger generation;  // changes only on cable edges
+static int attempts;
+static NSUUID *attemptedID;
+static BOOL attemptedUSB;
 
-static void stopSessionWatch(void) {
-    [sessionWatch terminate];
-    sessionWatch = nil;
+static enum { NoWireless, WirelessStarting, WirelessStreaming } wireless;
+static struct Wake {
+    enum { Idle, Starting, Identifying, Resuming } phase;
+    unsigned session;
+    BOOL failed, ended, sawEmpty;
+} wake;
+
+static void tryConnect(void);
+static void beginUnplug(void);
+static void sessionEvent(NSString *line);
+
+static void stopLogWatch(NSTask *__strong *slot) {
+    NSTask *task = *slot;
+    *slot = nil;
+    [task terminate];
 }
 
-static void stopDirectLinkWatch(void) {
-    [directLinkWatch terminate];
-    directLinkWatch = nil;
+static void clearSession(void) {
+    managedID = nil;
+    awaitingSession = NO;
+    unplugging = NO;
+    wireless = NoWireless;
+    wake = (struct Wake){0};
+    stopLogWatch(&sessionWatch);
 }
 
-static void startSessionWatch(void (^onReady)(NSString *reason)) {
-    stopSessionWatch();
-    __block BOOL onWireless = NO;
+// Watch before a wake or unplug can occur. A failed wake can be over before a newly spawned
+// listener sees the first event. SidecarCore reports list changes, but no reason or first frame.
+static void watchSession(BOOL restartOnLoss) {
+    if (sessionWatch) return;
     startLogWatch(&sessionWatch, @"SidecarDisplayAgent",
-        @"eventMessage CONTAINS \"=== Sidecar Connected\" OR eventMessage CONTAINS \"AVCVideoStream-didStart\" OR "
-         "eventMessage CONTAINS \"Reconnect Failed\" OR eventMessage CONTAINS \"=== Display Wake: Reconnecting\"",
-        ^(NSString *line) {
-            if ([line containsString:@"Reconnect Failed"]) onReady(@"Sidecar could not reconnect");
-            else if ([line containsString:@"Display Wake: Reconnecting"]) onReady(@"Sidecar is resuming over the unplugged cable");
-            else if ([line containsString:@"=== Sidecar Connected"]) onWireless = ![line containsString:@"[Direct]"];
-            else if (onWireless && [line containsString:@"AVCVideoStream-didStart"]) onReady(@"Sidecar moved to wireless");
+        @"eventMessage BEGINSWITH \"=== Display Wake\" OR eventMessage BEGINSWITH \"=== Display Sleep\" OR "
+         "eventMessage BEGINSWITH \"=== Sidecar \" OR eventMessage BEGINSWITH \"=== User Logout\" OR "
+         "eventMessage CONTAINS \"AVCVideoStream-didStart\" OR eventMessage CONTAINS \"Reconnect Failed\" OR "
+         "eventMessage CONTAINS \"Sidecar Error Alert\"", ^(NSString *line) { sessionEvent(line); }, ^{
+            // A missing part of a wake must never be combined with a later session.
+            wake = (struct Wake){0};
+            if (restartOnLoss) watchSession(NO);
+            if (!sessionWatch && unplugging) beginUnplug();
         });
 }
 
-static BOOL pluggedIn = NO;       // an iPad is on a USB-C port
-static BOOL wantConnect = NO;     // still waiting to start Sidecar for this plug-in
-static BOOL requestInFlight = NO;  // serialize Sidecar connects and disconnects
-static NSUUID *managedID;         // only this iPad may be disconnected on unplug
-static NSUUID *directLinkID;      // the sole visible iPad when rapportd announced the cable
-static NSUInteger generation = 0; // invalidate old callbacks on a cable change or a newer attempt
-static int connectFailures = 0;
-static const int kMaxConnectFailures = 3;
-static const double kConnectRetrySeconds = 5;  // after a failed connect, if no device change comes first
-static const double kUnplugFallbackSeconds = 10;  // if neither log line shows up
-static const double kWakeGraceSeconds = 3;       // allow a normal resume to finish
-static const double kWakeFinalCheckSeconds = 12; // include Sidecar's ten-second timeout
-static const double kWakeUSBWaitSeconds = 30;    // allow the wired link to return
-static NSUInteger wakeGeneration;
-static BOOL waitingForWakeUSB;
-
-static void scheduleDisconnect(void);
-static void connectDevice(SidecarDevice *device);
-
-static void cancelWakeRecovery(void) {
-    ++wakeGeneration;
-    waitingForWakeUSB = NO;
+static BOOL canConnect(void) {
+    if (CGDisplayIsAsleep(CGMainDisplayID())) return NO;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return ![session[@"CGSSessionScreenIsLocked"] boolValue];
 }
 
-// Connect once the iPad is reachable over the cable: rapportd logs "Bonjour device changed ... DirectLink"
-// when it finds the iPad on the cable's network link. Sidecar's own USB flag says the same, but SidecarRelay
-// publishes it to clients several seconds late. Called on plug-in, on that log line, and on every change to
-// Sidecar's device list. A connect can still time out if the iPad doesn't answer (SidecarErrorDomain -201,
-// e.g. while it is still waking), and nothing may change on the iPad's side afterward, so a failed connect
-// also tries again after kConnectRetrySeconds. Calling this when there's nothing to do is harmless.
-static void tryConnect(void) {
-    if (requestInFlight || (!wantConnect && !waitingForWakeUSB)) return;
-    NSArray<SidecarDevice *> *devices = manager().devices;
-    NSArray<SidecarDevice *> *connected = manager().connectedDevices;
-    if (waitingForWakeUSB) {
-        if (!pluggedIn || connected.count || CGDisplayIsAsleep(CGMainDisplayID())) {
-            cancelWakeRecovery();
-            return;
+// A session adopted after an agent restart may already be on wireless, with no new handoff
+// to observe. SidecarDisplayAgent maps dataLink 4 to AWDL, 6 to WiFi, 8 to USB and 9 to Direct.
+static BOOL alreadyWireless(SidecarDevice *device) {
+    if (!device || ![manager() respondsToSelector:@selector(configForDevice:)]) return NO;
+    SidecarDisplayConfig *config = [manager() configForDevice:device];
+    if (![config respondsToSelector:@selector(dataLink)]) return NO;
+    NSInteger link = config.dataLink.integerValue;
+    return link == 4 || link == 6;
+}
+
+static void finishUnplug(NSString *reason) {
+    if (!unplugging || requestInFlight || awaitingSession) return;
+    unplugging = NO;
+    // Re-read the managed device. A user may have switched sessions during the handoff.
+    SidecarDevice *device = deviceWithID(manager().connectedDevices, managedID);
+    if (device) NSLog(@"%@; disconnecting", reason);
+    requestInFlight = YES;
+    disconnectSidecar(device ? @[device] : @[], ^(BOOL success) {
+        requestInFlight = NO;
+        if (success) {
+            disconnectedID = deviceWithID(manager().connectedDevices, device.identifier).identifier;
+            clearSession();
+            if (device) clearStaleConnection();
+            wantConnect = pluggedIn;
         }
-        SidecarDevice *device = deviceWithID(devices, managedID);
-        if (!(device.status & kSidecarStatusUSB)) return;
-        NSLog(@"Sidecar failed to resume after wake, retrying once");
-        connectDevice(device);
-        return;
-    }
-    NSString *wanted = preferredDeviceName();
-    // A DirectLink log doesn't identify an iPad. Wait for per-device USB status when choosing by name
-    // or when the visible device list doesn't match the single iPad seen at discovery.
-    BOOL direct = !wanted && devices.count == 1 && [directLinkID isEqual:devices.firstObject.identifier];
-    SidecarDevice *device = targetDevice(devices, wanted, !direct);
-    if (connected.count > 0) {
-        SidecarDevice *managed = deviceWithID(connected, managedID);
-        if (managed && ![managedID isEqual:device.identifier]) {
-            // On a quick replug, wait for the cable to identify itself before switching iPads.
-            if (!device && !targetDevice(devices, nil, YES)) return;
-            wantConnect = NO;
-            scheduleDisconnect();
-            return;
-        }
-        // An agent restart can find a session already running on the selected cable.
-        if (!managed && (device.status & kSidecarStatusUSB)) managed = deviceWithID(connected, device.identifier);
-        managedID = managed.identifier;
-        NSLog(@"Sidecar already connected");
-        wantConnect = NO;
-        stopDirectLinkWatch();
-        return;
-    }
-    managedID = nil;
-    if (!device.identifier) return;
-    connectDevice(device);
+        tryConnect();  // a new cable may have arrived during the request
+    });
+}
+
+static void beginUnplug(void) {
+    if (requestInFlight || !managedID) return;
+    unplugging = YES;
+    if (awaitingSession) return;
+    // A disconnect on a dead Direct link never reaches the iPad. A paused session has
+    // no video to strand, and an established wireless stream is already safe to close.
+    SidecarDevice *device = deviceWithID(manager().connectedDevices, managedID);
+    if (!device) finishUnplug(@"Session ended");
+    else if (CGDisplayIsAsleep(CGMainDisplayID())) finishUnplug(@"Sidecar is paused");
+    else if (wireless == WirelessStreaming) finishUnplug(@"Sidecar is on wireless");
+    else if (!sessionWatch && alreadyWireless(device)) finishUnplug(@"Sidecar reports wireless without video events");
 }
 
 static void connectDevice(SidecarDevice *device) {
-    cancelWakeRecovery();
-    NSUInteger mine = ++generation;
+    wake = (struct Wake){0};
+    NSUInteger mine = generation;
     requestInFlight = YES;
+    managedID = device.identifier;
+    wireless = NoWireless;
+    watchSession(YES);
     NSLog(@"Connecting Sidecar to %@", device.name);
     [manager() connectToDevice:device completion:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             requestInFlight = NO;
             if (!error) {
-                managedID = device.identifier;
+                awaitingSession = !deviceWithID(manager().connectedDevices, managedID);
                 NSLog(@"Sidecar connected to %@", device.name);
+            } else {
+                NSLog(@"Sidecar connect failed: %@", error.localizedDescription);
+                clearSession();
             }
             if (mine != generation) {
-                // The cable changed while Sidecar was answering. A late failure costs the new plug-in no retries.
                 if (pluggedIn) tryConnect();
-                else if (!error) scheduleDisconnect();
+                else if (!error) beginUnplug();
                 return;
             }
-            if (error) {
-                NSLog(@"Sidecar connect failed: %@", error.localizedDescription);
-                if (!wantConnect) return;  // a wake retry has no further attempts
-                if (++connectFailures < kMaxConnectFailures) {
-                    after(kConnectRetrySeconds, ^{ if (mine == generation) tryConnect(); });
-                    return;
-                }
-                NSLog(@"Giving up on connecting Sidecar");
+            if (error && wantConnect && attempts < 3) {
+                tryConnect();  // USB may have arrived during a DirectLink attempt
+                return;
             }
             wantConnect = NO;
-            stopDirectLinkWatch();
+            stopLogWatch(&directLinkWatch);
         });
     }];
 }
 
-// A wake can report "Sidecar Connected" and fail milliseconds later. Only video starting
-// confirms the resume. Require a failed wake for our iPad so a manual disconnect stays off.
-static BOOL wakeFailed(NSDate *wake, NSUUID *identifier) {
-    NSTask *task = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/log"];
-    // Sidecar can start reconnecting slightly before the workspace posts its wake notification.
-    NSString *start = [NSString stringWithFormat:@"@%lld", (long long)wake.timeIntervalSince1970 - 2];
-    NSString *end = [NSString stringWithFormat:@"@%lld", (long long)ceil(wake.timeIntervalSince1970 + kWakeFinalCheckSeconds)];
-    NSString *predicate =
-        @"process == \"SidecarDisplayAgent\" AND (eventMessage CONTAINS \"=== Display Wake\" OR "
-         "eventMessage CONTAINS \"=== Sidecar Reconnecting to\" OR eventMessage CONTAINS \"Reconnect Failed\" OR "
-         "eventMessage CONTAINS \"Sidecar Error Alert\" OR eventMessage CONTAINS \"AVCVideoStream-didStart\")";
-    task.arguments = @[@"show", @"--style", @"compact", @"--start", start, @"--end", end, @"--predicate", predicate];
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    NSError *error;
-    if (![task launchAndReturnError:&error]) {
-        NSLog(@"Could not check Sidecar wake: %@", error.localizedDescription);
-        return NO;
-    }
-    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
-    [task waitUntilExit];
-    if (task.terminationStatus != 0) {
-        NSLog(@"Could not check Sidecar wake: log show exited with status %d", task.terminationStatus);
-        return NO;
-    }
-
-    // Sidecar logs the first eight characters of the device UUID as its IDS label.
-    NSString *label = [NSString stringWithFormat:@"IDS %@ ", [identifier.UUIDString substringToIndex:8]];
-    __block enum { idle, waking, resumingDevice, failed } state = idle;
-    readLogEntries([NSMutableData data], data, @"SidecarDisplayAgent[", ^(NSString *line) {
-        if ([line containsString:@"Display Wake: Reconnecting"]) {
-            state = waking;
-        } else if ([line containsString:@"=== Display Wake ==="] || [line containsString:@"AVCVideoStream-didStart"]) {
-            state = idle;
-        } else if (state != idle && [line containsString:@"=== Sidecar Reconnecting to"]) {
-            state = [line containsString:label] ? resumingDevice : idle;
-        } else if (state == resumingDevice &&
-                   ([line containsString:@"Sidecar Error Alert"] || [line containsString:@"Reconnect Failed"])) {
-            state = failed;
+static void tryConnect(void) {
+    if (requestInFlight || awaitingSession || !pluggedIn || (!wantConnect && !(wake.failed && wake.ended))) return;
+    NSArray<SidecarDevice *> *connected = manager().connectedDevices;
+    if (disconnectedID && deviceWithID(connected, disconnectedID)) return;
+    disconnectedID = nil;
+    NSArray<SidecarDevice *> *devices = manager().devices;
+    if (wake.failed) {
+        if (connected.count) {
+            // The native list can lag the Ended event. A new session after an empty
+            // list is a new user/system decision, even when it's the very same iPad.
+            if (wake.sawEmpty || !deviceWithID(connected, managedID)) wake = (struct Wake){0};
+            return;
         }
-    });
-    return state == failed;
+        wake.sawEmpty = YES;
+        SidecarDevice *device = deviceWithID(devices, managedID);
+        if (!(device.status & kSidecarStatusUSB) || !canConnect()) return;
+        NSLog(@"Sidecar failed to resume after wake, retrying once");
+        connectDevice(device);
+        return;
+    }
+
+    NSString *wanted = preferredDeviceName();
+    // A DirectLink announcement doesn't identify an iPad.
+    BOOL direct = !wanted && devices.count == 1 && [directLinkID isEqual:devices.firstObject.identifier];
+    SidecarDevice *device = targetDevice(devices, wanted, !direct);
+    if (connected.count) {
+        SidecarDevice *managed = deviceWithID(connected, managedID);
+        if (managed && ![managedID isEqual:device.identifier]) {
+            if (!device && !targetDevice(devices, nil, YES)) return;
+            wantConnect = NO;
+            beginUnplug();
+            return;
+        }
+        if (!managed && (device.status & kSidecarStatusUSB)) {
+            managed = deviceWithID(connected, device.identifier);
+            if (managed && alreadyWireless(managed)) wireless = WirelessStreaming;
+        }
+        managedID = managed.identifier;
+        if (managed) watchSession(YES);
+        else clearSession();
+        NSLog(@"Sidecar already connected");
+        wantConnect = NO;
+        stopLogWatch(&directLinkWatch);
+        return;
+    }
+
+    if (managedID) clearSession();
+    if (!device.identifier) {
+        attemptedID = nil;
+        return;
+    }
+    // Consume each readiness edge once. Duplicated notifications, our own disconnect
+    // and unrelated changes in the device list must not spin up another request.
+    BOOL usb = (device.status & kSidecarStatusUSB) != 0;
+    if (usb) directLinkID = nil;
+    if ([attemptedID isEqual:device.identifier] && (attemptedUSB || !usb)) return;
+    if (!canConnect()) return;
+    attemptedID = device.identifier;
+    attemptedUSB = usb;
+    ++attempts;
+    connectDevice(device);
 }
 
-static void checkWake(NSDate *wake, NSUInteger mine) {
-    if (mine != wakeGeneration || waitingForWakeUSB || manager().connectedDevices.count) return;
-    NSUUID *identifier = managedID;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (!wakeFailed(wake, identifier)) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (mine != wakeGeneration || waitingForWakeUSB || ![identifier isEqual:managedID]) return;
-            waitingForWakeUSB = YES;
+static void displayPaused(void) {
+    wake = (struct Wake){0};
+    wireless = NoWireless;
+    finishUnplug(@"Sidecar is paused");
+}
+
+// A rapid sleep/wake starts a new UUID before the old one finishes closing. The start
+// contains the full UUID. Ended prints the first 32 bits in hex without leading zeroes.
+static void sessionEvent(NSString *line) {
+    if (!managedID) return;
+    // A LaunchAgent may see Sidecar pause without any workspace screen notification.
+    if ([line containsString:@"=== Display Sleep: Disconnecting ==="]) {
+        displayPaused();
+        return;
+    }
+    if ([line containsString:@"=== Sidecar Disconnect "] || [line containsString:@"=== User Logout"]) {
+        if (requestInFlight) return;  // our disconnect owns the completion
+        wantConnect = NO;
+        stopLogWatch(&directLinkWatch);
+        clearSession();
+        return;
+    }
+    if ([line containsString:@"=== Display Sleep ==="] || [line containsString:@"=== Display Wake ==="] ||
+        [line containsString:@"=== Sidecar Connect "]) {
+        wake = (struct Wake){0};
+        wireless = NoWireless;
+        return;
+    }
+    if ([line containsString:@"Display Wake: Reconnecting"]) {
+        if (unplugging) finishUnplug(@"Sidecar is resuming over the unplugged cable");
+        else if (pluggedIn && !requestInFlight && !wantConnect) wake = (struct Wake){ .phase = Starting };
+        return;
+    }
+
+    NSRange prefix = [line rangeOfString:@"=== Sidecar Session "];
+    if (prefix.location != NSNotFound && wake.phase != Idle) {
+        NSScanner *scanner = [NSScanner scannerWithString:[line substringFromIndex:NSMaxRange(prefix)]];
+        unsigned tag;
+        if (![scanner scanHexInt:&tag]) return;
+        if ([scanner scanString:@"-" intoString:NULL]) {
+            wake = (struct Wake){ .phase = Identifying, .session = tag };
+        } else if (wake.phase == Resuming && tag == wake.session && [scanner scanString:@"Ended" intoString:NULL]) {
+            wake.ended = YES;
             tryConnect();
-            if (!waitingForWakeUSB) return;
-            NSLog(@"Waiting for the same iPad to return on USB after a failed wake");
-            after(kWakeUSBWaitSeconds, ^{
-                if (mine != wakeGeneration) return;
-                NSLog(@"iPad did not return on USB in time for wake recovery");
-                cancelWakeRecovery();
-            });
-        });
-    });
-}
+        }
+        return;
+    }
 
-static void displayWoke(void) {
-    cancelWakeRecovery();
-    if (!pluggedIn || !managedID || requestInFlight || wantConnect || sessionWatch) return;
-    NSDate *wake = [NSDate date];
-    NSUInteger mine = wakeGeneration;
-    after(kWakeGraceSeconds, ^{
-        if (mine != wakeGeneration) return;
-        after(kWakeFinalCheckSeconds - kWakeGraceSeconds, ^{ checkWake(wake, mine); });
-        checkWake(wake, mine);
-    });
+    if ([line containsString:@"=== Sidecar Reconnecting to "] || [line containsString:@"=== Sidecar Connected "]) {
+        NSString *label = [NSString stringWithFormat:@"IDS %@ ", [managedID.UUIDString substringToIndex:8]];
+        wireless = NoWireless;
+        if (![line containsString:label]) {
+            wake = (struct Wake){0};
+        } else if ([line containsString:@"=== Sidecar Reconnecting to "]) {
+            if (wake.phase == Identifying) wake.phase = Resuming;
+        } else if ([line containsString:@"[AWDL]"] || [line containsString:@"[WiFi]"]) {
+            wireless = WirelessStarting;
+        }
+    } else if ([line containsString:@"AVCVideoStream-didStart"] && [line containsString:@"didSucceed=1"]) {
+        if (wake.phase == Resuming) NSLog(@"Sidecar resumed after wake");
+        wake = (struct Wake){0};
+        if (wireless == WirelessStarting) {
+            wireless = WirelessStreaming;
+            finishUnplug(@"Sidecar moved to wireless");
+        }
+    } else if ([line containsString:@"Reconnect Failed"] || [line containsString:@"Sidecar Error Alert"]) {
+        if (unplugging) finishUnplug(@"Sidecar could not reconnect");
+        else if (wake.phase == Resuming) {
+            wake.failed = YES;
+            tryConnect();
+        }
+    }
 }
 
 static void observeDisplayPower(NSNotificationCenter *workspace) {
     [workspace addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:NSOperationQueue.mainQueue
-                       usingBlock:^(NSNotification *note) { cancelWakeRecovery(); }];
+                       usingBlock:^(NSNotification *note) { displayPaused(); }];
     [workspace addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:NSOperationQueue.mainQueue
-                       usingBlock:^(NSNotification *note) { displayWoke(); }];
+                       usingBlock:^(NSNotification *note) { tryConnect(); }];
+    NSNotificationCenter *distributed = NSDistributedNotificationCenter.defaultCenter;
+    [distributed addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:NSOperationQueue.mainQueue
+                         usingBlock:^(NSNotification *note) { tryConnect(); }];
+    // The CLI can be asked to disconnect between sessions, when macOS has nothing to disconnect.
+    [distributed addObserverForName:kManualDisconnect object:nil queue:NSOperationQueue.mainQueue
+                         usingBlock:^(NSNotification *note) {
+        wantConnect = NO;
+        stopLogWatch(&directLinkWatch);
+        wake = (struct Wake){0};
+    }];
 }
 
-static void scheduleDisconnect(void) {
-    if (requestInFlight || !managedID) return;
-    NSUInteger mine = generation;
-    void (^finish)(NSString *) = ^(NSString *reason) {
-        if (mine != generation) return;
-        ++generation;
-        stopSessionWatch();
-        // The user may have switched sessions during the wireless handoff.
-        SidecarDevice *device = deviceWithID(manager().connectedDevices, managedID);
-        if (device) NSLog(@"%@; disconnecting", reason);
-        requestInFlight = YES;
-        disconnectSidecar(device ? @[device] : @[], ^(BOOL success) {
-            requestInFlight = NO;
-            if (success) {
-                managedID = nil;
-                if (device) clearStaleConnection();
-                wantConnect = pluggedIn;
+static void observeSidecar(void) {
+    // Prime SidecarCore's cache and internal Darwin observers. These notifications run
+    // after its generation changes, so re-reading connectedDevices sees the new list.
+    (void)manager().connectedDevices;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserverForName:@"SidecarDevicesChangedNotification" object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+        if (requestInFlight && attemptedID && attemptedUSB &&
+            !(deviceWithID(manager().devices, attemptedID).status & kSidecarStatusUSB)) attemptedID = nil;
+        tryConnect();
+    }];
+    [center addObserverForName:@"SidecarDisplayManagerConnectedDevicesChangedNotification" object:nil
+                         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+        if (requestInFlight) return;
+        NSArray *connected = manager().connectedDevices;
+        if (!deviceWithID(connected, disconnectedID)) disconnectedID = nil;
+        if (managedID && connected.count) {
+            if (!deviceWithID(connected, managedID)) clearSession();
+            else if (awaitingSession || !sessionWatch) {
+                awaitingSession = NO;
+                if (unplugging) beginUnplug();
             }
-            tryConnect();  // a new cable may have arrived before the disconnect finished
-        });
-    };
-    if (CGDisplayIsAsleep(CGMainDisplayID())) {
-        finish(@"Mac display is asleep, so Sidecar is paused");
-        return;
-    }
-    startSessionWatch(finish);
-    after(kUnplugFallbackSeconds, ^{ finish(@"Did not see Sidecar move to wireless"); });
-}
-
-static void directLinkChanged(BOOL up) {
-    NSArray<SidecarDevice *> *devices = manager().devices;
-    directLinkID = up && devices.count == 1 ? devices.firstObject.identifier : nil;
-    tryConnect();
+        }
+        tryConnect();
+    }];
 }
 
 static void portsChanged(BOOL now) {
     if (now == pluggedIn) return;
-    cancelWakeRecovery();
     pluggedIn = now;
+    wake = (struct Wake){0};
     ++generation;
+    wantConnect = now;
+    stopLogWatch(&directLinkWatch);
     if (now) {
         NSLog(@"iPad plugged in");
-        stopSessionWatch();
-        wantConnect = YES;
-        connectFailures = 0;
-        directLinkID = nil;
-        stopDirectLinkWatch();
+        unplugging = NO;
+        attempts = 0;
+        attemptedID = directLinkID = nil;
         if (!preferredDeviceName()) {
             startLogWatch(&directLinkWatch, @"rapportd",
                 @"eventMessage BEGINSWITH \"Bonjour device\" AND eventMessage CONTAINS \"DirectLink\"",
-                ^(NSString *line) { directLinkChanged(![line containsString:@"Bonjour device lost"]); });
+                ^(NSString *line) {
+                    NSArray<SidecarDevice *> *devices = manager().devices;
+                    BOOL up = ![line containsString:@"Bonjour device lost"];
+                    directLinkID = up && devices.count == 1 ? devices.firstObject.identifier : nil;
+                    tryConnect();
+                }, nil);
         }
         tryConnect();
     } else {
         NSLog(@"iPad unplugged");
-        wantConnect = NO;
-        stopDirectLinkWatch();
-        scheduleDisconnect();
+        beginUnplug();
     }
 }
 
 static void portMessage(void *refcon, io_service_t service, natural_t messageType, void *argument) {
-    portsChanged(iPadOnUSBCPort());
+    @autoreleasepool { portsChanged(iPadOnUSBCPort()); }
 }
 
 static int watch(void) {
@@ -494,19 +551,13 @@ static int watch(void) {
     }
     IOObjectRelease(ports);
 
-    // SidecarRelay bumps this whenever a device's status changes, such as the iPad becoming reachable over USB.
-    int token;
-    notify_register_dispatch(deviceGenerationNotification().UTF8String, &token, dispatch_get_main_queue(), ^(int t) { tryConnect(); });
-
+    observeSidecar();
     observeDisplayPower(NSWorkspace.sharedWorkspace.notificationCenter);
 
     NSLog(@"Watching for an iPad on USB-C");
     portsChanged(iPadOnUSBCPort());  // an iPad already plugged in, including after a restart
-    // Drain a pool per pass: objects Foundation autoreleases on the main thread (such as each stopped
-    // log stream's NSTask and pipe) would otherwise pile up in main's pool, which never drains.
-    for (;;) @autoreleasepool {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1e10, true);
-    }
+    CFRunLoopRun();
+    return 1;
 }
 
 int main(int argc, const char *argv[]) {
@@ -539,6 +590,7 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         if ([command isEqualToString:@"disconnect"]) {
+            [NSDistributedNotificationCenter.defaultCenter postNotificationName:kManualDisconnect object:nil];
             disconnectSidecar(manager().connectedDevices, ^(BOOL success) { exit(success ? 0 : 1); });
             CFRunLoopRun();
             return 1;

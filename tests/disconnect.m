@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #define dlopen(path, mode) ((void *)1)
+#define NSDistributedNotificationCenter NSNotificationCenter
 #define main sidecarMain
 #include "../auto-sidecar.m"
 #undef main

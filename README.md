@@ -9,7 +9,7 @@ macOS has no setting or Shortcuts action for this. `auto-sidecar` is a tiny back
 - A Mac and iPad that support Sidecar, signed in to the same Apple Account
 - Xcode Command Line Tools (`xcode-select --install`) to compile
 
-Tested on macOS 27.2.
+Developed on macOS 27.2. The wake recovery tests use traces from macOS 27.3.
 
 ## Install
 
@@ -46,7 +46,7 @@ Logs go to `~/Library/Logs/auto-sidecar.log`.
 
 ## How it works
 
-The agent listens for macOS events. It schedules short checks after a failed connection, a display wake, or an unplug. It doesn't poll in the background.
+The agent reacts to cable changes, Sidecar notifications, display power and screen unlock. It uses no timers, polling or historical log queries. macOS controls how quickly the iPad becomes reachable and how long its own connection attempts take.
 
 ### Detecting the cable
 
@@ -67,41 +67,35 @@ It calls the private `SidecarCore.framework`, the API behind Control Center's Sc
 
 Sidecar can only run over the cable once `rapportd` has found the iPad on the cable's network link, a few seconds after plug-in. A connect sent earlier silently goes over wireless and takes several seconds longer. When a single iPad is visible and no name is configured, the agent can connect as soon as `rapportd` logs `Bonjour device changed ... DirectLink`.
 
-That log message doesn't tell the agent which iPad is plugged in. When several iPads are visible or a name is configured, the agent waits for the USB flag on the specific device. SidecarRelay publishes this flag (bit `0x1000000`) and announces changes on the Darwin notification `user.uid.<uid>.com.apple.sidecar-relay.device-generation`. This can take a few extra seconds.
+That log message doesn't tell the agent which iPad is plugged in. When several iPads are visible or a name is configured, the agent waits for the USB flag (bit `0x1000000`) on the specific device. SidecarCore delivers `SidecarDevicesChangedNotification` and `SidecarDisplayManagerConnectedDevicesChangedNotification` after invalidating its cached lists. The agent reads those lists again on each relevant change.
 
-If the iPad doesn't answer (for example, while it's still waking up), the connect times out after 10 seconds with an alert on the Mac. The agent tries again on the next change to the iPad's status, or 5 seconds later if none comes first, up to 3 attempts per plug-in. Replugging gives the iPad three fresh attempts, even if an earlier request is still finishing.
+A failed plug-in attempt needs a fresh readiness event to try again. For example, the USB flag might arrive during an early DirectLink attempt, or the cable link might drop and come back. Repeated reports of the same state do nothing. The agent makes at most three attempts per plug-in and starts no new connection while the display sleeps or the screen is locked.
 
 ### Resuming after a lock or display sleep
 
-macOS normally resumes Sidecar itself. The agent checks for a session 3 seconds after the display wakes and again at 12 seconds to catch a slow timeout. If no session is active, it checks a short window of the Mac's Sidecar log for a failed wake attempt on the iPad it was managing. Sidecar can report "Connected" just before failing, so the agent treats video starting as evidence of a successful resume. A manual disconnect alone never triggers a retry.
+macOS owns the pause and resume. During a rapid wake it can start a new session before the old one finishes closing. On December 14, the new session reported “Connected” and then closed with Sidecar error `-101` before video started. SidecarCore's list notifications don't report the reason.
 
-After a confirmed failure the agent retries once, only if the same iPad is still plugged in and reachable over USB. If the USB link needs time to return, the agent listens for up to 30 seconds. Another session, a cable change, or a new sleep cancels the pending retry. The original macOS error alert may still appear.
+The agent keeps a filtered `log stream` open for `SidecarDisplayAgent` while managing a session. It matches the wake to the iPad's IDS label and the new session's UUID. An older session ending cannot trigger recovery. Successful video, a manual connect or disconnect, another active session, sleep or a cable change cancels recovery.
+
+After an explicit error alert or reconnect failure **and** the matching session ending, the agent makes one recovery request as soon as the Mac is awake and unlocked, no session is active, and the same iPad is reachable over USB. It never substitutes a different iPad. The manual `disconnect` command also cancels pending requests when the session list is already empty. The first macOS error alert may still appear. See [the investigation notes](IMPOSSIBLE.md) for the evidence and hardware verification limits.
 
 ### Unplugging cleanly
 
 The agent remembers the iPad's identifier and checks it again just before disconnecting. If you switch to another iPad while the agent waits for wireless, the new session stays open. If you plug the cable back in after a disconnect request has gone out, the agent waits for the result and checks whether it needs to reconnect.
 
-Disconnecting right after the cable is pulled leaves the iPad stuck on a "Connection lost" screen, and the next connect fails with an "Unable to Connect" alert on the Mac. The system logs (`log show --predicate 'process == "SidecarRelay" OR process == "SidecarDisplayAgent"'`) show why:
+A disconnect sent over the dead USB link never reaches the iPad and can leave it on “Connection lost”. Sidecar normally reconnects over AWDL, Apple's direct wireless link. The agent looks for the managed iPad's wireless connection and a successful `AVCVideoStream-didStart` before sending the disconnect. A configured display alone can precede the first frame. If the watcher restarts while a session is already wireless, it can read the transport from `configForDevice:`.
 
-1. The Sidecar session runs over the USB cable's direct network link (`link type Direct`), not regular Wi-Fi (the session is flagged `NoiWiFi`).
-2. A disconnect sent after the unplug goes out on that dead link and fails (`EADDRNOTAVAIL`), so the iPad never hears it.
-3. A few seconds after the unplug, Sidecar's video stream times out (`RTCP Timeout`), and Sidecar reconnects on its own over AWDL, Apple's direct Wi-Fi link between devices.
-
-So on unplug, the agent watches the log until the session is back up over wireless, and only then disconnects. The disconnect goes out over AWDL, the iPad receives it, and it ends the session and goes to sleep. Being back up means `SidecarDisplayAgent` has logged `=== Sidecar Connected ... [AWDL] ===` and then `AVCVideoStream-didStart`, once video is flowing to the iPad again. A disconnect sent between those two lines still leaves "Connection lost" on screen for a few seconds. This typically happens about 3.5 seconds after the unplug.
-
-If the iPad is gone entirely (for example, unplugged while the Mac was asleep), Sidecar's reconnect fails and it logs `Reconnect Failed`; the agent disconnects right away. If none of these messages shows up within 10 seconds of the unplug (for example, if Apple rewords them), it disconnects anyway.
-
-While the Mac's display is asleep, Sidecar pauses the session. When the display wakes, it logs `=== Display Wake: Reconnecting ===` and tries to resume over the cable; if the cable is gone, it gives up 10 seconds later with an error alert on the Mac. A paused session has no video on the iPad to leave on "Connection lost", so if the display is asleep at unplug (checked with `CGDisplayIsAsleep`), or Sidecar starts resuming after one, the agent disconnects right away. Disconnecting a session that isn't running skips Sidecar's cleanup. Part of that cleanup is changing the state of the Darwin notification `user.uid.<uid>.com.apple.sidecar-display-agent.connection-generation`, and Control Center only rereads which iPads are connected when that state changes. Without it, the Screen Mirroring icon stays lit. So after every unplug the agent changes that state itself, by flipping its top bit, which Sidecar never sets.
+When the display sleeps, the session is paused and can be closed immediately on unplug. If the cable comes out just before sleep, Sidecar's own pause event lets the agent finish disconnecting even when macOS skips the workspace sleep notification. The agent also closes a session that starts to resume over a missing cable or reports a terminal reconnect failure. A paused session can skip the usual Screen Mirroring status update, so the agent invalidates the cached connection generation after a successful disconnect.
 
 None of this is documented by Apple. Other tools that use the same API: [Ocasio-J/SidecarLauncher](https://github.com/Ocasio-J/SidecarLauncher) and [sezaakgun/SidecarLauncher](https://github.com/sezaakgun/SidecarLauncher).
 
 ## Caveats
 
-`SidecarCore` is a private framework. A future macOS update could rename or change it and break this tool. Several signals are undocumented log messages (`rapportd`'s `DirectLink` discovery, and `SidecarDisplayAgent`'s connect, video-start and reconnect-failure lines) and a status bit, any of which Apple could change. If the plug-in signals change, Sidecar still starts once its own status catches up. If the unplug messages change, the agent falls back to disconnecting 10 seconds after the unplug. If Sidecar takes longer than that to move to wireless, the iPad may be left on "Connection lost" until it gives up on its own.
+`SidecarCore`, the USB status bit and the event formats are private to Apple. A macOS update can change them. If the session stream exits unexpectedly, the agent discards the partial wake and restarts the stream once. If it exits again, the native transport can still identify a wireless link on unplug, but it cannot confirm the first video frame. Missing failure evidence leaves wake recovery off. If the handoff events stop arriving, the agent has no timed disconnect fallback. You can still run `auto-sidecar disconnect` manually.
 
 ## Tests
 
-Run `./tests/run.sh` on macOS. The tests simulate Sidecar devices, display sleep and wake, cable changes and log messages. The installer test uses a temporary home directory and a stand-in for `launchctl`, so your running agent and display sessions stay untouched.
+Run `./tests/run.sh` on macOS. The suite replays the failed wake and healthy direct and wireless wakes with simulated devices. It varies the order of the failure, session end, native list updates and USB availability. It also checks user cancellation, cable races, stream loss, CLI exit codes and device selection. The installer test uses a temporary home directory and a stand-in for `launchctl`. These tests leave the running agent and display sessions untouched.
 
 ## License
 
